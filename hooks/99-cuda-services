@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# 99-cuda-services — systemd-sleep hook: protect CUDA/NVIDIA across suspend/resume.
+#
+# Reads /etc/cuda-safe-suspend/services.conf for user services to stop/start
+# and the target user (TARGET_USER=... or first non-comment line).
+#
+# pre:  stop CUDA services → wait for GPU release → unload nvidia modules
+# post: load nvidia modules → verify devices → start CUDA services
+#
+# Logs to journald: journalctl -t cuda-safe-suspend
+set -euo pipefail
+
+CONFIG="/etc/cuda-safe-suspend/services.conf"
+HOOK_NAME="cuda-safe-suspend"
+
+log() { logger -t "$HOOK_NAME" "$*"; }
+
+# --- Determine user ---
+find_target_user() {
+    if [ -f "$CONFIG" ]; then
+        local u
+        u="$(awk -F= '/^TARGET_USER=/ {print $2}' "$CONFIG" | tr -d '[:space:]' | head -1)"
+        if [ -n "$u" ]; then
+            echo "$u"
+            return
+        fi
+    fi
+    # fallback: owner of the config directory, else owner of /home/*
+    if [ -d /etc/cuda-safe-suspend ]; then
+        stat -c '%U' /etc/cuda-safe-suspend 2>/dev/null || true
+    fi
+}
+
+TARGET_USER="${TARGET_USER:-$(find_target_user)}"
+if [ -z "$TARGET_USER" ]; then
+    log "ERROR: TARGET_USER not set and could not be detected — abort"
+    exit 0  # never block suspend
+fi
+
+TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || true)"
+if [ -z "$TARGET_UID" ]; then
+    log "ERROR: user '$TARGET_USER' does not exist — abort"
+    exit 0
+fi
+
+XDG_RUNTIME="/run/user/$TARGET_UID"
+
+# --- Read service list ---
+read_services() {
+    if [ ! -f "$CONFIG" ]; then
+        return
+    fi
+    grep -v '^\s*#' "$CONFIG" | grep -v '^\s*$' | grep -v '^TARGET_USER=' | tr '\n' ' '
+}
+
+run_user() {
+    sudo -u "$TARGET_USER" \
+        XDG_RUNTIME_DIR="$XDG_RUNTIME" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME/bus" \
+        systemctl --user "$@"
+}
+
+# --- Pre-suspend: stop, wait, unload ---
+pre_suspend() {
+    log "=== PRE-SUSPEND ==="
+
+    local svcs
+    svcs="$(read_services)"
+
+    if [ -z "$svcs" ]; then
+        log "No services configured — skip service stop"
+    else
+        log "Stopping services: $svcs"
+        # shellcheck disable=SC2086  # word-splitting intentional: service list → multiple args
+        run_user stop $svcs 2>&1 | while IFS= read -r line; do log "systemctl: $line"; done || true
+
+        # Wait for CUDA contexts to release with timeout
+        local waited=0
+        local timeout=10
+        while [ "$waited" -lt "$timeout" ]; do
+            if lsof /dev/nvidia* 2>/dev/null | grep -q .; then
+                log "Waiting for /dev/nvidia* release (${waited}s/${timeout}s)..."
+                sleep 1
+                waited=$((waited + 1))
+            else
+                log "/dev/nvidia* released after ${waited}s"
+                break
+            fi
+        done
+
+        if [ "$waited" -ge "$timeout" ]; then
+            log "WARNING: /dev/nvidia* still busy after timeout — forcing module unload"
+        fi
+    fi
+
+    # Unload NVIDIA modules (order matters: child modules first)
+    log "Unloading NVIDIA modules..."
+    for mod in nvidia_uvm nvidia_drm nvidia_modeset nvidia; do
+        if lsmod | grep -q "^${mod} "; then
+            if modprobe -r "$mod" 2>&1; then
+                log "  unloaded: $mod"
+            else
+                log "  WARNING: failed to unload $mod (may be in use)"
+            fi
+        else
+            log "  already unloaded: $mod"
+        fi
+    done
+
+    log "PRE-SUSPEND complete"
+}
+
+# --- Post-resume: load, verify, start ---
+post_resume() {
+    log "=== POST-RESUME ==="
+
+    # Load NVIDIA modules
+    log "Loading NVIDIA modules..."
+    for mod in nvidia nvidia_modeset nvidia_drm nvidia_uvm; do
+        if modprobe "$mod" 2>&1; then
+            log "  loaded: $mod"
+        else
+            log "  ERROR: failed to load $mod"
+        fi
+    done
+
+    # Verify device nodes
+    if [ -c /dev/nvidia0 ]; then
+        log "OK: /dev/nvidia0 present"
+    else
+        log "WARNING: /dev/nvidia0 missing after module load"
+    fi
+
+    # Restart services
+    local svcs
+    svcs="$(read_services)"
+
+    if [ -z "$svcs" ]; then
+        log "No services configured — skip service start"
+    else
+        log "Starting services: $svcs"
+        sleep 1  # let driver settle
+        # shellcheck disable=SC2086  # word-splitting intentional: service list → multiple args
+        run_user start $svcs 2>&1 | while IFS= read -r line; do log "systemctl: $line"; done || true
+    fi
+
+    log "POST-RESUME complete"
+}
+
+# --- Fail-safe wrapper: errors must not block suspend ---
+_pre_wrapper() {
+    set +e
+    pre_suspend
+    local rc=$?
+    if [ $rc -ne 0 ]; then
+        log "PRE-SUSPEND exited with rc=$rc (non-fatal — continuing suspend)"
+    fi
+    return 0  # never block suspend
+}
+
+_post_wrapper() {
+    set +e
+    post_resume
+    local rc=$?
+    if [ $rc -ne 0 ]; then
+        log "POST-RESUME exited with rc=$rc — attempting emergency service restart"
+
+        # Last-resort: blindly start services even if everything else failed
+        local svcs
+        svcs="$(read_services)"
+        if [ -n "$svcs" ]; then
+            log "Emergency start: $svcs"
+            # shellcheck disable=SC2086  # word-splitting intentional: service list → multiple args
+            run_user start $svcs 2>&1 | while IFS= read -r line; do log "systemctl: $line"; done || true
+        fi
+    fi
+    return 0
+}
+
+# --- Main ---
+case "$1/$2" in
+    pre/suspend|pre/hibernate|pre/hybrid-sleep|pre/suspend-then-hibernate)
+        _pre_wrapper
+        ;;
+    post/suspend|post/hibernate|post/hybrid-sleep|post/suspend-then-hibernate)
+        _post_wrapper
+        ;;
+    *)
+        log "Unknown action: '$1' '$2' — ignored"
+        ;;
+esac
